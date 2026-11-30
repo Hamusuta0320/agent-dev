@@ -28,7 +28,7 @@ func (p *fakeProvider) Chat(ctx context.Context, messages []domain.AIChatMessage
 			ToolCalls: []domain.ToolCall{{Id: "call_1", Name: "echo", Arguments: `{"text":"hi"}`}},
 		}, nil
 	case 3:
-		// 第三轮是 Loop 收尾时给会话拟标题，不是对话
+		// 第三次请求是调用方在后台拟标题，不是对话
 		return domain.ChatResult{Content: "标题：修个 bug。"}, nil
 	}
 	return domain.ChatResult{Content: "改好了", Reasoning: "收尾"}, nil
@@ -95,8 +95,8 @@ func TestLoopRecordsSession(t *testing.T) {
 	}
 
 	// 第二次请求应该已经带上历史（system + 用户 + 第一轮 assistant + tool）
-	if len(p.calls) != 3 {
-		t.Fatalf("应该请求三次模型（两轮对话 + 一次拟标题），实际 %d", len(p.calls))
+	if len(p.calls) != 2 {
+		t.Fatalf("应该请求两次模型（两轮对话），实际 %d", len(p.calls))
 	}
 	if len(p.calls[1]) != 4 {
 		t.Fatalf("第二次请求应该带 4 条消息，实际 %d: %+v", len(p.calls[1]), p.calls[1])
@@ -104,12 +104,16 @@ func TestLoopRecordsSession(t *testing.T) {
 	if p.calls[1][0].Role != domain.RoleSystem || p.calls[1][3].Role != domain.RoleTool {
 		t.Fatalf("历史顺序不对: %+v", p.calls[1])
 	}
-	// 第三次是收尾拟标题：拟出来的标题去掉"标题："和句号存进会话，/resume 列表认的就是它
-	if len(p.calls[2]) != 2 || p.calls[2][0].Content != titleSystemPrompt {
-		t.Fatalf("第三次请求应该是拟标题: %+v", p.calls[2])
+	// 标题不归 Loop 管：Loop 返回时会话还没有标题，调用方拿去后台拟
+	if session.Title != "" {
+		t.Fatalf("Loop 不该自己拟标题: %q", session.Title)
 	}
-	if session.Title != "修个 bug" {
-		t.Fatalf("会话标题不对: %q", session.Title)
+	user, reply := TitleSource(session)
+	if user != "改个 bug" || reply != "改好了" {
+		t.Fatalf("拟标题的原文不对: user=%q reply=%q", user, reply)
+	}
+	if title := SuggestTitle(domain.Ctx{Provider: p, Context: context.Background()}, user, reply); title != "修个 bug" {
+		t.Fatalf("会话标题不对: %q", title)
 	}
 }
 

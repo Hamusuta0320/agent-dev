@@ -22,9 +22,8 @@ func Loop(ctx domain.Ctx) error {
 	}
 	ctx.Session.AppendUser(ctx.Prompt, ctx.Images...)
 	_, err := Run(ctx, ctx.Session)
-	// 聊完一轮就把会话命名一次：/resume 的列表里只有时间戳认不出是哪一次。
-	// 已经有标题（不是第一轮）就什么都不做；拟不出来也不影响这一轮的结果
-	ensureTitle(ctx, ctx.Session)
+	// 会话标题不在这里拟：标题请求最多要等二十秒，压在这一轮的收尾里会让人以为
+	// 回答还没完。调用方在这之后用 TitleSource/SuggestTitle 放到后台去拟
 	return err
 }
 

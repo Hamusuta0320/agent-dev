@@ -26,37 +26,12 @@ const titleSystemPrompt = `你在给一段编程助手和用户的会话起标�
 - 用中文，不超过 20 个字，不要引号、书名号、句号，也不要"会话""讨论"这类废话；
 - 只输出标题本身，不要解释。`
 
-// ensureTitle 给还没有标题的会话起一个标题，已经有了就什么也不做。
-// 第一轮聊完之后调一次：/resume 列表里只有一串时间戳的话，谁也认不出那是哪一次会话。
-// 拟标题失败（没配模型、超时、模型返回空）不算错误，退回用用户的第一句提问凑一个，
-// 免得为了一个标题把这一轮的收尾搞成失败。
-func ensureTitle(ctx domain.Ctx, session *domain.Session) {
-	if session == nil || strings.TrimSpace(session.Title) != "" {
-		return
-	}
-	user, reply := titleSource(session)
-	if user == "" {
-		return
-	}
-	title := askTitle(ctx, user, reply)
-	if title == "" {
-		title = fallbackTitle(user)
-	}
-	if title == "" {
-		return
-	}
-	session.Title = title
-
-	emit := ctx.Emit
-	if emit == nil {
-		emit = consoleEmit()
-	}
-	emit(domain.Event{Kind: domain.EventTitle, Text: title})
-}
-
-// titleSource 挑出拟标题要用的原文：用户的第一句提问，加上模型对它的那段回答。
+// TitleSource 挑出拟标题要用的原文：用户的第一句提问，加上模型对它的那段回答。
 // 提问本身就够拟标题了，带上回答是为了"继续""按你说的改"这种单看认不出聊什么的提问。
-func titleSource(session *domain.Session) (user, reply string) {
+func TitleSource(session *domain.Session) (user, reply string) {
+	if session == nil {
+		return "", ""
+	}
 	for _, msg := range session.Messages {
 		switch msg.Role {
 		case domain.RoleUser:
@@ -70,6 +45,17 @@ func titleSource(session *domain.Session) (user, reply string) {
 		}
 	}
 	return user, reply
+}
+
+// SuggestTitle 用这段原文拟一个标题：先请模型起，模型不配合（没配模型、报错、
+// 返回空）就退回用提问压一行。只读传入的字符串、不碰会话，调用方想放到后台
+// 异步跑就异步跑。
+func SuggestTitle(ctx domain.Ctx, user, reply string) string {
+	title := askTitle(ctx, user, reply)
+	if title == "" {
+		title = fallbackTitle(user)
+	}
+	return title
 }
 
 // askTitle 把这段原文发给模型拟个标题。任何失败都返回空串，由调用方兜底

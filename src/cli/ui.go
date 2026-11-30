@@ -185,6 +185,13 @@ type printedMsg struct{}
 // cursorReleaseMsg 表示"重画完了，真光标可以交回去了"（见 cursorHold）
 type cursorReleaseMsg struct{}
 
+// titleMsg 是后台拟好的会话标题。它不跟这一轮的生命周期走：到的时候界面可能
+// 已经空闲，甚至已经在跑下一轮，所以带上标题属于哪条会话
+type titleMsg struct {
+	session *domain.Session
+	title   string
+}
+
 // resizeSettleMsg 是"改尺寸之后安静下来一拍"。gen 是排这一拍时的尺寸序号：
 // 到时序号已经变了，说明拖拽还在继续，这一拍就不作数，等新的那一拍。
 type resizeSettleMsg struct{ gen int }
@@ -692,6 +699,27 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case doneMsg:
 		return m.finish(msg.err)
+
+	case titleMsg:
+		if msg.title == "" || msg.session == nil {
+			return m, nil
+		}
+		if strings.TrimSpace(msg.session.Title) == "" {
+			// 正在跑的会话先别写：这一轮收尾落盘时可能正在读会话，下一轮会再拟
+			if msg.session == m.cur && m.runner != nil {
+				return m, nil
+			}
+			msg.session.Title = msg.title
+			if m.store != nil {
+				_ = m.store.Save(msg.session)
+			}
+		}
+		if msg.session != m.cur {
+			return m, nil
+		}
+		// 窗口标题跟着换：缩到后台时靠它认出这个窗口在聊什么
+		setWindowTitle(msg.title)
+		return m, m.print(hintStyle.Render("· 会话标题 " + msg.title))
 
 	case tea.PasteMsg:
 		// 确认框里粘贴：当成"拒绝并说明"的内容，和打字是一回事
@@ -2245,6 +2273,8 @@ func (m model) startRun(display, prompt string, images []domain.Image) (tea.Mode
 
 	ctx, cancel := context.WithCancel(context.Background())
 	r := &runner{ch: make(chan domain.Event, 256)}
+	// 标题单独走一个 channel：它不该占着这一轮的事件流，拟得慢也不影响回答收尾
+	titleCh := make(chan string, 1)
 
 	m.cancel = cancel
 	m.runner = r
@@ -2291,6 +2321,28 @@ func (m model) startRun(display, prompt string, images []domain.Image) (tea.Mode
 		if saveErr := store.Save(cur); saveErr != nil && r.err == nil {
 			r.err = saveErr
 		}
+		// 拟标题不挡这一轮：另起一个 goroutine，算完通过 titleCh 送回界面。
+		// 已经有标题（不是第一轮）或者没得可拟时直接关掉 channel，界面不用等
+		if cur != nil && strings.TrimSpace(cur.Title) == "" {
+			user, reply := core.TitleSource(cur)
+			if user != "" {
+				go func() {
+					defer close(titleCh)
+					title := core.SuggestTitle(domain.Ctx{
+						Provider: p,
+						// 不跟这一轮一起取消：跑完才拟的，中断按钮/退出时才该停
+						Context: context.Background(),
+					}, user, reply)
+					if title != "" {
+						titleCh <- title
+					}
+				}()
+			} else {
+				close(titleCh)
+			}
+		} else {
+			close(titleCh)
+		}
 	}()
 
 	// 把用户原话原样回显到历史区，多行输入也保留换行。
@@ -2306,6 +2358,7 @@ func (m model) startRun(display, prompt string, images []domain.Image) (tea.Mode
 		m.spin.Tick,
 		m.toolSpin.Tick,
 		waitEvent(r),
+		waitTitle(cur, titleCh),
 	)
 }
 
@@ -3314,6 +3367,18 @@ func (m model) wrap(s string) string {
 }
 
 func answerStyle() lipgloss.Style { return lipgloss.NewStyle() }
+
+// waitTitle 等后台拟好的标题。没标题可拟（已经有标题、或者会话里没得挑）时
+// channel 会直接关掉，这里返回一个空消息，界面忽略
+func waitTitle(session *domain.Session, ch <-chan string) tea.Cmd {
+	return func() tea.Msg {
+		title, ok := <-ch
+		if !ok || title == "" {
+			return titleMsg{}
+		}
+		return titleMsg{session: session, title: title}
+	}
+}
 
 // waitEvent 读一个事件，channel 关了就把这一轮的结果交出去
 func waitEvent(r *runner) tea.Cmd {

@@ -189,6 +189,20 @@ type Manager struct {
 	// http.Server.Shutdown 只等活跃请求自己结束，并不会取消它们的 Context，
 	// 不主动退的话它们会一直挂着，把 Shutdown 拖到超时
 	closing chan struct{}
+
+	// async 记着后台杂活（跑的一轮、异步拟标题）的 goroutine。测试删临时目录前
+	// 要等它们收尾，不然 goroutine 事后还会去写一遍已经被删掉的会话文件
+	async sync.WaitGroup
+	// titleCtx 管着所有异步拟标题的请求：测试收尾时取消它，免得假模型里
+	// "一直等到 ctx 结束" 的那种步骤把收尾拖满 20 秒
+	titleCtx    context.Context
+	titleCancel context.CancelFunc
+}
+
+// waitAsync 取消还在等模型的标题请求，并等后台 goroutine 收尾。只给测试用
+func (m *Manager) waitAsync() {
+	m.titleCancel()
+	m.async.Wait()
 }
 
 // workspace 是一个工作区在服务端的形态：它存会话的地方，加上它自己的目录
@@ -205,14 +219,17 @@ func newManager(opt Options) *Manager {
 			root = r
 		}
 	}
+	titleCtx, titleCancel := context.WithCancel(context.Background())
 	m := &Manager{
-		cfg:     opt.Cfg,
-		cfgPath: opt.CfgPath,
-		root:    root,
-		workdir: opt.WorkDir,
-		spaces:  make(map[string]*workspace),
-		live:    make(map[string]*Session),
-		closing: make(chan struct{}),
+		cfg:         opt.Cfg,
+		cfgPath:     opt.CfgPath,
+		root:        root,
+		workdir:     opt.WorkDir,
+		spaces:      make(map[string]*workspace),
+		live:        make(map[string]*Session),
+		closing:     make(chan struct{}),
+		titleCtx:    titleCtx,
+		titleCancel: titleCancel,
 	}
 	// 启动目录永远算一个工作区，它的 store 由调用方准备好（老会话迁移在里面）
 	m.register(opt.WorkDir, opt.Store)
@@ -364,6 +381,8 @@ func (m *Manager) open(id string) (*Session, error) {
 			return existing, nil
 		}
 		s := newSession(ws.Store, data, cfgMode)
+		s.async = &m.async
+		s.titleCtx = m.titleCtx
 		m.live[id] = s
 		m.mu.Unlock()
 		return s, nil
@@ -386,6 +405,8 @@ func (m *Manager) createIn(ws *workspace) *Session {
 	}
 	data := domain.NewSession(ws.Path)
 	s := newSession(ws.Store, data, m.cfg.Mode)
+	s.async = &m.async
+	s.titleCtx = m.titleCtx
 	m.live[data.Id] = s
 	return s
 }

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"strings"
 	"sync"
 
 	"hamusuta/agent-dev/src/config"
@@ -46,6 +47,11 @@ type Session struct {
 
 	// seq 是事件序号，每条会话各算各的
 	seq int
+
+	// async 是 Manager 的后台杂活计数器（跑的一轮、异步拟标题用）
+	async *sync.WaitGroup
+	// titleCtx 管着异步拟标题的请求，Manager 收尾时会取消它
+	titleCtx context.Context
 
 	// running / cancel 是正在跑的那一轮。cancel 用来中断
 	running bool
@@ -466,7 +472,15 @@ func (s *Session) Start(cfg config.GlobalConfig, prompt string, images []domain.
 
 	s.broadcast(startedEvent(0, prompt, images))
 
+	// 这一轮的 goroutine 也算进后台杂活：测试收尾时先等它（连同它起的拟标题）
+	// 跑完，再删临时目录。计数要在 goroutine 起来之前加，Wait 才等得到
+	if s.async != nil {
+		s.async.Add(1)
+	}
 	go func() {
+		if s.async != nil {
+			defer s.async.Done()
+		}
 		defer cancel()
 		runErr := core.Loop(domain.Ctx{
 			Prompt:   prompt,
@@ -490,6 +504,12 @@ func (s *Session) Start(cfg config.GlobalConfig, prompt string, images []domain.
 		saveErr := s.store.Save(data)
 
 		s.mu.Lock()
+		// 标题放到这一轮收尾之后去拟，别占回答的时间。原文这时候取：
+		// 下一轮要等 running=false 才能开，此刻没人会往会话里追加消息
+		var titleUser, titleReply string
+		if strings.TrimSpace(data.Title) == "" {
+			titleUser, titleReply = core.TitleSource(data)
+		}
 		s.running = false
 		s.cancel = nil
 		// 这一轮结束了，还挂着的确认没人会来点了，清掉免得越攒越多
@@ -514,6 +534,36 @@ func (s *Session) Start(cfg config.GlobalConfig, prompt string, images []domain.
 			s.broadcast(doneEvent(seq, data.LastAssistant()))
 		default:
 			s.broadcast(errorEvent(seq, runErr, errors.Is(runErr, context.Canceled)))
+		}
+
+		// 拟标题不挡这一轮：浏览器那边已经收到 done，标题算完再单独推一条事件。
+		// 新一轮要是已经开跑（它会自己拟、收尾时也会落盘），这次就不掺和了
+		if titleUser != "" {
+			if s.async != nil {
+				s.async.Add(1)
+			}
+			go func() {
+				if s.async != nil {
+					defer s.async.Done()
+				}
+				titleCtx := s.titleCtx
+				if titleCtx == nil {
+					titleCtx = context.Background()
+				}
+				title := core.SuggestTitle(domain.Ctx{Provider: p, Context: titleCtx}, titleUser, titleReply)
+				if title == "" {
+					return
+				}
+				s.mu.Lock()
+				if s.running || strings.TrimSpace(data.Title) != "" {
+					s.mu.Unlock()
+					return
+				}
+				data.Title = title
+				s.mu.Unlock()
+				_ = s.store.Save(data)
+				s.emit(domain.Event{Kind: domain.EventTitle, Text: title})
+			}()
 		}
 	}()
 	return nil

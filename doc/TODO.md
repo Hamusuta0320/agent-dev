@@ -396,7 +396,9 @@
       这段历史最后一轮的回答。
 - [x] 第一轮聊完自动给会话起标题（`src/core/title.go`）：把用户第一句提问和模型那段回答
       发给模型拟一个 20 字以内的中文标题，存进 `domain.Session.Title`；模型不给力就退回用
-      提问本身截一段。`/resume` 列表里标题跟在 id 后面（`session.Store.readTitle` 只读文件头，
+      提问本身截一段。标题请求不压在这一轮的收尾里：core 只提供 `TitleSource` / `SuggestTitle`，
+      CLI 和 webui 在回答结束后另起 goroutine 去拟，拟好再单独更新窗口标题/推一条事件。
+      `/resume` 列表里标题跟在 id 后面（`session.Store.readTitle` 只读文件头，
       不解析整份会话），`/session` 和恢复说明里也带上了。老会话没有标题，恢复后接着聊一轮会补上。
 - [x] 运行中排队（`src/cli/queue.go`）：一轮还在跑时按 Enter 不再丢弃，消息排进队里
       显示在输入框上方；这一轮正常跑完就自动接上队头那条，中断或出错时留着不发。

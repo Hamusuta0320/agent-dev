@@ -24,91 +24,63 @@ func (p *titleProvider) Chat(ctx context.Context, messages []domain.AIChatMessag
 	return domain.ChatResult{Content: p.reply}, nil
 }
 
-// 第一轮聊完就给会话起个标题，拟用的原文是用户第一句提问和模型对它的回答
-func TestEnsureTitleNamesSession(t *testing.T) {
-	p := &titleProvider{reply: "给 /resume 列表加会话标题。"}
+// 拟标题用的原文是用户的第一句提问和模型对它的回答
+func TestTitleSource(t *testing.T) {
 	s := domain.NewSession(".")
-	s.AppendUser("session要优化下，可以第一轮会话后生成一个session标题")
-	s.AppendAssistant("好的，我加一个标题字段。", "", nil)
+	s.AppendUser("第一问")
+	s.AppendAssistant("第一答", "", nil)
+	s.AppendUser("第二问")
+	user, reply := TitleSource(s)
+	if user != "第一问" || reply != "第一答" {
+		t.Fatalf("原文不对: user=%q reply=%q", user, reply)
+	}
 
-	ensureTitle(domain.Ctx{Provider: p, Context: context.Background()}, s)
+	if u, r := TitleSource(domain.NewSession(".")); u != "" || r != "" {
+		t.Fatalf("空会话没有可拟的原文: user=%q reply=%q", u, r)
+	}
+}
 
-	if s.Title != "给 /resume 列表加会话标题" {
-		t.Fatalf("标题不对: %q", s.Title)
+// 模型能起就按模型的来
+func TestSuggestTitleNamesSession(t *testing.T) {
+	p := &titleProvider{reply: "给 /resume 列表加会话标题。"}
+	title := SuggestTitle(domain.Ctx{Provider: p, Context: context.Background()},
+		"session要优化下，可以第一轮会话后生成一个session标题",
+		"好的，我加一个标题字段。")
+
+	if title != "给 /resume 列表加会话标题" {
+		t.Fatalf("标题不对: %q", title)
 	}
 	if p.calls != 1 {
 		t.Fatalf("应该问一次模型，实际 %d", p.calls)
 	}
 }
 
-// 已经有标题就不再打扰模型：这是第一轮之后才做的事，不是每轮都做
-func TestEnsureTitleKeepsExisting(t *testing.T) {
-	p := &titleProvider{reply: "另一个标题"}
-	s := domain.NewSession(".")
-	s.Title = "原来的标题"
-	s.AppendUser("随便问点什么")
-
-	ensureTitle(domain.Ctx{Provider: p, Context: context.Background()}, s)
-
-	if s.Title != "原来的标题" || p.calls != 0 {
-		t.Fatalf("有标题就不该再拟: title=%q calls=%d", s.Title, p.calls)
-	}
-}
-
-// 拟标题失败（接口报错、模型返回空）不算错误，退回用第一句提问凑一个，
+// 拟标题失败（接口报错、模型返回空、没配模型）不算错误，退回用第一句提问凑一个，
 // 否则 /resume 列表里还是一串时间戳
-func TestEnsureTitleFallsBackToPrompt(t *testing.T) {
-	s := domain.NewSession(".")
-	s.AppendUser("  把恢复会话的列表\n 弄得能看懂一点，现在只有时间戳 ")
-	s.AppendAssistant("好", "", nil)
+func TestSuggestTitleFallsBackToPrompt(t *testing.T) {
+	const ask = "  把恢复会话的列表\n 弄得能看懂一点，现在只有时间戳 "
+	const want = "把恢复会话的列表 弄得能看懂一点，现在只有时间戳"
 
-	ensureTitle(domain.Ctx{Provider: &titleProvider{err: errors.New("接口挂了")}, Context: context.Background()}, s)
-	if s.Title != "把恢复会话的列表 弄得能看懂一点，现在只有时间戳" {
-		t.Fatalf("该退回成第一句提问: %q", s.Title)
+	if got := SuggestTitle(domain.Ctx{Provider: &titleProvider{err: errors.New("接口挂了")}, Context: context.Background()}, ask, "好"); got != want {
+		t.Fatalf("接口报错时该退回成第一句提问: %q", got)
 	}
-
-	// 模型返回空也是同样的兜底
-	blank := domain.NewSession(".")
-	blank.AppendUser("改个 bug")
-	ensureTitle(domain.Ctx{Provider: &titleProvider{reply: "  "}, Context: context.Background()}, blank)
-	if blank.Title != "改个 bug" {
-		t.Fatalf("模型返回空时也该兜底: %q", blank.Title)
+	if got := SuggestTitle(domain.Ctx{Provider: &titleProvider{reply: "  "}, Context: context.Background()}, "改个 bug", ""); got != "改个 bug" {
+		t.Fatalf("模型返回空时也该兜底: %q", got)
 	}
-}
-
-// 没有模型的会话（比如只跑工具）就别硬拟标题了，也不能崩
-func TestEnsureTitleWithoutProvider(t *testing.T) {
-	s := domain.NewSession(".")
-	s.AppendUser("改个 bug")
-
-	ensureTitle(domain.Ctx{Context: context.Background()}, s)
-
-	if s.Title != "改个 bug" {
-		t.Fatalf("没模型时也该用提问兜底: %q", s.Title)
-	}
-}
-
-// 还没有任何消息的会话没什么可拟的，保持空标题
-func TestEnsureTitleSkipsEmptySession(t *testing.T) {
-	s := domain.NewSession(".")
-	p := &titleProvider{reply: "不该被问到"}
-
-	ensureTitle(domain.Ctx{Provider: p, Context: context.Background()}, s)
-
-	if s.Title != "" || p.calls != 0 {
-		t.Fatalf("空会话不该拟标题: title=%q calls=%d", s.Title, p.calls)
+	if got := SuggestTitle(domain.Ctx{Context: context.Background()}, "改个 bug", ""); got != "改个 bug" {
+		t.Fatalf("没模型时也该用提问兜底: %q", got)
 	}
 }
 
 // 模型爱把标题写成"标题：xxx"、加上引号或者一长串，这些都得收拾干净
 func TestCleanTitle(t *testing.T) {
 	cases := map[string]string{
-		"标题：给恢复会话列表加标题。":    "给恢复会话列表加标题",
-		"《给会话起标题》":          "给会话起标题",
-		`"给 /resume 加标题"`:   "给 /resume 加标题",
-		"给会话起标题\n（另一个说法）":   "给会话起标题",
-		"  加个标题  ":          "加个标题",
-		"标题：":               "",
+		"标题：给恢复会话列表加标题。":  "给恢复会话列表加标题",
+		"《给会话起标题》":        "给会话起标题",
+		`"给 /resume 加标题"`: "给 /resume 加标题",
+		"给会话起标题\n（另一个说法）": "给会话起标题",
+		"  加个标题  ":        "加个标题",
+		"标题：":             "",
 	}
 	for in, want := range cases {
 		if got := cleanTitle(in); got != want {

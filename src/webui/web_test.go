@@ -99,13 +99,16 @@ func newTestManager(t *testing.T) *Manager {
 		Current: "测",
 		Mode:    "full",
 	}
-	return newManager(Options{
+	m := newManager(Options{
 		WorkDir: dir,
 		Root:    root,
 		CfgPath: filepath.Join(dir, "config.yaml"),
 		Cfg:     cfg,
 		Store:   store,
 	})
+	// 等异步拟标题的 goroutine 收尾，别让它去写已经被删掉的临时目录
+	t.Cleanup(m.waitAsync)
+	return m
 }
 
 // collect 从订阅者那里攒事件，等到 pred 成立或超时
