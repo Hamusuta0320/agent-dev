@@ -24,6 +24,9 @@ func estimateTokens(s string) int {
 	return (ascii+3)/4 + wide*3/5
 }
 
+// EstimateTokens 是 estimateTokens 的导出版本。界面显示流式思考收了多少 token 要用
+func EstimateTokens(s string) int { return estimateTokens(s) }
+
 // estimateMessages 估一批对话消息（不含系统提示词）的占用
 func estimateMessages(messages []domain.AIChatMessage) int {
 	total := 0

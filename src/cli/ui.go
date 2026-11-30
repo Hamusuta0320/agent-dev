@@ -88,10 +88,9 @@ func testCfgPath() string {
 // 运行中在底部预览几行，结束后打到上方历史区；太长的内容只显示开头几行，
 // 完整内容在会话文件里
 const (
-	previewReasoningLines = 4
-	previewAnswerLines    = 10
-	printReasoningLines   = 30
-	printToolResultLines  = 12
+	previewAnswerLines   = 10
+	printReasoningLines  = 30
+	printToolResultLines = 12
 	// toolArgRunes 是一行工具参数摘要最多保留的字符数
 	toolArgRunes = 80
 	// toolErrRunes 是失败原因最多保留的字符数
@@ -287,6 +286,11 @@ type model struct {
 	reasoning      *strings.Builder
 	answer         *strings.Builder
 	reasoningShown bool
+	// thinkStart 是当前这段思考开始的时间，thinkTotal 是这一轮已经结束的思考段
+	// 累计（模型可能思考-调工具-再思考）。底部状态行和结束后那行折叠标题靠它们
+	// 算耗时
+	thinkStart time.Time
+	thinkTotal time.Duration
 	// attachments 是贴进来、等着随下一条提问一起发出去的图片。
 	// 发送、切换会话、按 Esc 都会清空
 	attachments []imageAttachment
@@ -2227,6 +2231,8 @@ func (m model) startCompact() (tea.Model, tea.Cmd) {
 	m.reasoning.Reset()
 	m.answer.Reset()
 	m.reasoningShown = false
+	m.thinkStart = time.Time{}
+	m.thinkTotal = 0
 
 	cur, store, workdir := m.cur, m.store, m.workdir
 	limit := m.contextLimit
@@ -2288,6 +2294,8 @@ func (m model) startRun(display, prompt string, images []domain.Image) (tea.Mode
 	m.reasoning.Reset()
 	m.answer.Reset()
 	m.reasoningShown = false
+	m.thinkStart = time.Time{}
+	m.thinkTotal = 0
 
 	cur, store, workdir := m.cur, m.store, m.workdir
 	limit := m.contextLimit
@@ -2390,10 +2398,14 @@ func (m model) handleEvent(ev domain.Event) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case domain.EventReasoning:
+		if m.thinkStart.IsZero() {
+			m.thinkStart = time.Now()
+		}
 		m.reasoning.WriteString(ev.Text)
 		m.status = "思考中…"
 
 	case domain.EventContent:
+		m.endThinking()
 		out = append(out, m.reasoningBlock()...)
 		m.answer.WriteString(ev.Text)
 		m.status = "回答中…"
@@ -2415,6 +2427,7 @@ func (m model) handleEvent(ev domain.Event) (tea.Model, tea.Cmd) {
 		out = append(out, hintStyle.Render("· 会话标题 "+ev.Text))
 
 	case domain.EventAnswerEnd:
+		m.endThinking()
 		out = append(out, m.reasoningBlock()...)
 		answer := m.answer.String()
 		if strings.TrimSpace(answer) == "" {
@@ -2426,6 +2439,7 @@ func (m model) handleEvent(ev domain.Event) (tea.Model, tea.Cmd) {
 		m.reasoningShown = false
 
 	case domain.EventToolCall:
+		m.endThinking()
 		// 内容先挂到底部转圈，结果回来才带状态色打进历史区
 		m.status = "执行 " + ev.Call.Name + "…"
 		m.pending = append(m.pending, pendingCall{id: ev.Call.Id, lines: m.toolCallLines(ev.Call)})
@@ -2453,6 +2467,7 @@ func (m model) handleEvent(ev domain.Event) (tea.Model, tea.Cmd) {
 
 // finish 收尾：把没来得及打的内容补上，回到输入状态
 func (m model) finish(err error) (tea.Model, tea.Cmd) {
+	m.endThinking()
 	var out []string
 	out = append(out, m.reasoningBlock()...)
 	out = append(out, m.block("", answerStyle(), m.answer.String(), 0)...)
@@ -2473,6 +2488,8 @@ func (m model) finish(err error) (tea.Model, tea.Cmd) {
 	m.reasoning.Reset()
 	m.answer.Reset()
 	m.reasoningShown = false
+	m.thinkStart = time.Time{}
+	m.thinkTotal = 0
 
 	switch {
 	case err == nil:
@@ -3149,11 +3166,13 @@ func (m model) runningView() string {
 	if len(m.pending) > 0 {
 		b.WriteString(strings.Join(withMark(m.pendingLines(), m.spinMark()), "\n"))
 	} else {
-		b.WriteString(statusStyle.Render(m.spin.View() + " " + m.status))
-	}
-
-	if tail := tailLines(m.reasoning.String(), previewReasoningLines); tail != "" && !m.quiet {
-		b.WriteString("\n" + thinkStyle.Render(m.wrap("  "+tail)))
+		status := m.status
+		if !m.thinkStart.IsZero() {
+			// 正在思考：状态行带上耗时和已经收到的思考 tokens，思考正文不铺出来
+			status = fmt.Sprintf("思考中…（%s · ↓ %d tokens）",
+				durationLabel(m.thinkElapsed()), core.EstimateTokens(m.reasoning.String()))
+		}
+		b.WriteString(statusStyle.Render(m.spin.View() + " " + status))
 	}
 	if tail := tailLines(m.answer.String(), previewAnswerLines); tail != "" {
 		b.WriteString("\n" + m.wrap("  "+tail))
@@ -3161,18 +3180,51 @@ func (m model) runningView() string {
 	return b.String()
 }
 
-// reasoningBlock 是这一轮攒下来的思考内容，只在第一次被叫到时给出（之后 reasoningShown
-// 记成已显示，免得回答开头、结尾各打一遍）。精简显示下思考整段不打，但仍然标记成
-// 已显示——不然后面每来一段回答都会再判断一次。
+// endThinking 结束当前这段思考，把耗时累计进 thinkTotal
+func (m *model) endThinking() {
+	if m.thinkStart.IsZero() {
+		return
+	}
+	m.thinkTotal += time.Since(m.thinkStart)
+	m.thinkStart = time.Time{}
+}
+
+// thinkElapsed 是这一轮思考一共花了多久（含正在进行的这一段）
+func (m model) thinkElapsed() time.Duration {
+	d := m.thinkTotal
+	if !m.thinkStart.IsZero() {
+		d += time.Since(m.thinkStart)
+	}
+	return d
+}
+
+// durationLabel 把时长写成 3s / 1m20s / 1h2m 这种一行放得下的样子
+func durationLabel(d time.Duration) string {
+	d = d.Truncate(time.Second)
+	switch {
+	case d < time.Minute:
+		return fmt.Sprintf("%ds", int(d.Seconds()))
+	case d < time.Hour:
+		return fmt.Sprintf("%dm%02ds", int(d.Minutes()), int(d.Seconds())%60)
+	default:
+		return fmt.Sprintf("%dh%02dm", int(d.Hours()), int(d.Minutes())%60)
+	}
+}
+
+// reasoningBlock 是这一轮思考的折叠行：只说思考了多久、收了多少 token，正文不铺到
+// 历史区（它还在会话里，/resume 会重放）。只在第一次被叫到时给出（之后 reasoningShown
+// 记成已显示，免得回答开头、结尾各打一遍）。精简显示下连这行都不打。
 func (m *model) reasoningBlock() []string {
 	if m.reasoningShown {
 		return nil
 	}
 	m.reasoningShown = true
-	if m.quiet {
+	if m.quiet || strings.TrimSpace(m.reasoning.String()) == "" {
 		return nil
 	}
-	return m.block("思考", thinkStyle, m.reasoning.String(), printReasoningLines)
+	line := fmt.Sprintf("› 思考一下（%s · %d tokens）",
+		durationLabel(m.thinkElapsed()), core.EstimateTokens(m.reasoning.String()))
+	return []string{thinkStyle.Render(line)}
 }
 
 // block 把一段可能很长的文本整理成"标题 + 缩进正文"，maxLines 为 0 表示不截断。
