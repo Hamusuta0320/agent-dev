@@ -185,6 +185,17 @@ type printedMsg struct{}
 // cursorReleaseMsg 表示"重画完了，真光标可以交回去了"（见 cursorHold）
 type cursorReleaseMsg struct{}
 
+// resizeSettleMsg 是"改尺寸之后安静下来一拍"。gen 是排这一拍时的尺寸序号：
+// 到时序号已经变了，说明拖拽还在继续，这一拍就不作数，等新的那一拍。
+type resizeSettleMsg struct{ gen int }
+
+// cursorQueryTimeoutMsg 是光标位置查询迟迟没回：终端不支持或者响应丢了，
+// 这时候只清屏，别把界面卡在过渡态
+type cursorQueryTimeoutMsg struct{}
+
+// reprintAfterResizeMsg 是"清屏那一帧已经画出去了，可以把历史补回来"
+type reprintAfterResizeMsg struct{}
+
 // taskTickMsg 只用来让界面自己动一下：后台任务在跑的时候，耗时那栏每秒得刷新
 type taskTickMsg struct{}
 
@@ -286,9 +297,22 @@ type model struct {
 	// contextLimit 是配置里的上下文窗口大小，用来算已用百分比
 	contextLimit int
 
-	// cursorHold 为 true 表示这一小会儿别报真光标位置：终端刚改过尺寸，屏幕上
-	// 内容被重排过，渲染器那本账要等整帧重画完才对得回来（见 WindowSizeMsg）
+	// cursorHold 为 true 表示这一小会儿别报真光标位置：清屏重画还没完成，
+	// 渲染器那本账还没对回来（见 WindowSizeMsg）
 	cursorHold bool
+	// resizeGen 是尺寸变化的序号：每变一次加一。光标位置查询回来时拿它判断
+	// 这份位置是不是已经过期了（拖拽时尺寸会连着变）
+	resizeGen int
+	// queryGen 是已经发出去的光标查询对应的 resizeGen
+	queryGen int
+	// posQueryPending 表示光标位置查询已经发出、还没回来
+	posQueryPending bool
+	// reprintRows 是清屏之后要补回屏幕的历史行数（见 reprintAfterResizeMsg）
+	reprintRows int
+	// historyLog 是最近打出去的历史逻辑行。历史行本来只往终端写、不留底，
+	// 改尺寸清屏之后要把它补回屏幕，就得留一份最近的。
+	// 用指针是因为 model 到处按值复制，补出去的行得让所有副本看到同一份
+	historyLog *[]string
 	// printSeq 是"往历史区打了几批内容"的计数，只有一个用处：让帧内容每打一次就换
 	// 个样子（见 printMark），逼渲染器重画一帧、把真光标摆回输入框。
 	// 用指针是因为 model 到处按值复制，打在副本上的 print 也得让所有副本看到同一个数
@@ -399,6 +423,7 @@ func newModel(cfg config.GlobalConfig, store *session.Store, workdir string, cur
 		reasoning:    &strings.Builder{},
 		answer:       &strings.Builder{},
 		printSeq:     new(int),
+		historyLog:   new([]string),
 		queueIdx:     -1,
 		width:        80,
 	}
@@ -495,10 +520,66 @@ func cursorRelease() tea.Cmd {
 	return tea.Tick(cursorReleaseTime, func(time.Time) tea.Msg { return cursorReleaseMsg{} })
 }
 
+// resizeSettleTime 是改尺寸之后的静默时间：拖拽边框时尺寸会连着变，要等
+// 连续这么久没有新尺寸，才去问终端光标落在第几行、重新对齐屏幕。
+// 每来一个尺寸消息就对齐一次的话，拖拽过程中屏幕会被反复清掉重画，看着抖
+const resizeSettleTime = 100 * time.Millisecond
+
+// resizeSettleTick 是"再过一会儿看看尺寸停了没有"
+func resizeSettleTick(gen int) tea.Cmd {
+	return tea.Tick(resizeSettleTime, func(time.Time) tea.Msg { return resizeSettleMsg{gen: gen} })
+}
+
+// requestCursorPos 让终端回报光标位置（DSR，CSI 6 n）。
+// RequestCursorPosition 本身是个 Msg，要经过程序的输出循环才会真的写出去
+func requestCursorPos() tea.Cmd {
+	return func() tea.Msg { return tea.RequestCursorPosition() }
+}
+
+// cursorQueryTimeout 是光标位置查询的兜底：终端不回就别等了
+func cursorQueryTimeout() tea.Cmd {
+	return tea.Tick(200*time.Millisecond, func(time.Time) tea.Msg { return cursorQueryTimeoutMsg{} })
+}
+
+// reprintDelay 是清屏那一帧画出去之后再补历史的时间：60fps 下两帧足够
+const reprintDelay = 40 * time.Millisecond
+
+// reprintTick 是"清屏那一帧应该画出去了，补历史吧"
+func reprintTick() tea.Cmd {
+	return tea.Tick(reprintDelay, func(time.Time) tea.Msg { return reprintAfterResizeMsg{} })
+}
+
+// alignAfterResize 按光标回报的屏幕行把屏幕重新对齐（y 是 0 起的屏幕行号）。
+//
+// 终端重排之后，渲染器记的相对光标账就作废了，旧帧的几行可能留在屏幕上。
+// 光标停在输入框里，帧内偏移由 cursorTarget 算得出，两者一减就是帧顶在屏幕
+// 第几行——也是帧上方可见历史的行数。这时：
+//  1. 清屏（Raw 把光标送回左上角再擦，渲染器跟着重画一帧）；
+//  2. 等这一帧画出去，再把那几行历史从账本里补回屏幕，帧自然落回历史下面。
+//
+// 补回历史而不是把它滚进 scrollback，是为了让帧保持在历史下面：终端缩窗口时
+// 为了保住光标会把屏幕顶部的行滚进 scrollback，如果帧每次都被重画在最顶上，
+// 反复缩放就会把提示行一次次推进 scrollback（见 printLogLines）。
+func (m model) alignAfterResize(y int) (tea.Model, tea.Cmd) {
+	cur := m.cursorTarget()
+	m.cursorHold = true
+	keep := 0
+	if cur != nil {
+		keep = y - cur.Y
+	}
+	// 回报行号再离谱也不该超过屏幕高度
+	m.reprintRows = min(max(keep, 0), m.height)
+	return m, tea.Sequence(
+		tea.Raw("\x1b[H\x1b[2J"),
+		m.rebuild(),
+		reprintTick(),
+		cursorRelease(),
+	)
+}
+
 func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
-		prevWidth, prevHeight := m.width, m.height
 		m.width = max(msg.Width, 24)
 		m.height = max(msg.Height, 10)
 		// 输入框能放字的宽度 = 框总宽(width-4) 减去边框内边距(boxOverhead)
@@ -509,22 +590,10 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.started = true
 			return m, tea.Sequence(m.print(m.startupText()), textarea.Blink)
 		}
-		if m.width != prevWidth || m.height != prevHeight {
-			// 尺寸一变，渲染器记的那本账（帧在第几行、光标在哪）就作废了：终端已经把
-			// 屏幕上的内容重排过，而 inline 用的是相对光标，挪一格的落点全靠这本账。
-			// 这里干脆把账本清零重来：先打一屏空行把老内容顶出去，再清屏重画。
-			// 重画是逐行写出去的，写的同时账本也就对回来了。
-			//
-			// 光标这一小会儿先藏起来：账没对回来的时候报位置，它只会把光标摆错地方，
-			// 接着按错位置去擦、去画，屏幕上就留下一截旧帧。
-			m.cursorHold = true
-			return m, tea.Sequence(
-				m.print(strings.Repeat("\n", m.height)),
-				m.rebuild(),
-				cursorRelease(),
-			)
-		}
-		return m, nil
+		// 尺寸变了，终端会把屏幕内容按新宽度重排，渲染器那本相对光标的账就作废了。
+		// 等拖拽停下来问问光标位置，再重新对齐屏幕（见 resizeSettleMsg / alignAfterResize）。
+		m.resizeGen++
+		return m, resizeSettleTick(m.resizeGen)
 
 	case taskTickMsg:
 		// 这一拍用掉了，交给外层的 withTaskTicker 决定要不要再续一拍
@@ -539,6 +608,55 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case cursorReleaseMsg:
 		m.cursorHold = false
+		return m, nil
+
+	case resizeSettleMsg:
+		if msg.gen != m.resizeGen {
+			// 排这一拍之后尺寸又变了：拖拽还没停，这一拍不作数
+			return m, nil
+		}
+		if m.queryGen == m.resizeGen {
+			// 这一轮尺寸已经问过了
+			return m, nil
+		}
+		m.queryGen = m.resizeGen
+		m.posQueryPending = true
+		return m, tea.Batch(requestCursorPos(), cursorQueryTimeout())
+
+	case tea.CursorPositionMsg:
+		if !m.posQueryPending {
+			return m, nil
+		}
+		m.posQueryPending = false
+		if m.queryGen != m.resizeGen {
+			// 问完之后尺寸又变了，这份位置过期了；下一拍会重新问
+			return m, nil
+		}
+		return m.alignAfterResize(msg.Y)
+
+	case cursorQueryTimeoutMsg:
+		if !m.posQueryPending {
+			return m, nil
+		}
+		m.posQueryPending = false
+		if m.queryGen != m.resizeGen {
+			return m, nil
+		}
+		// 终端没回光标位置：不知道帧上方有几行历史，只清屏
+		m.cursorHold = true
+		m.reprintRows = 0
+		return m, tea.Sequence(
+			tea.Raw("\x1b[H\x1b[2J"),
+			m.rebuild(),
+			cursorRelease(),
+		)
+
+	case reprintAfterResizeMsg:
+		n := m.reprintRows
+		m.reprintRows = 0
+		if tail := m.historyTail(n); len(tail) > 0 {
+			return m, m.printText(strings.Join(tail, "\n"))
+		}
 		return m, nil
 
 	case modelsFetchedMsg:
@@ -3043,7 +3161,33 @@ func (m model) block(title string, titleStyle lipgloss.Style, text string, maxLi
 //
 // 最后还要跟一个 printed：插行的时候渲染器以为光标就在帧的左上角（见
 // cursedRenderer.insertAbove 里的 SetPosition(0,0)），真光标就被扔在那儿了。
+// printLogLines 是历史账本最多留多少行。补屏最多用一屏（几十行），留几百行
+// 足够覆盖折行拆出来的物理行，也不占什么内存
+const printLogLines = 500
+
+// print 把内容打到历史区，并记进历史账本（见 historyLog）
 func (m *model) print(text string) tea.Cmd {
+	m.rememberPrinted(text)
+	return m.printText(text)
+}
+
+// rememberPrinted 把这次打印的逻辑行记进账本：记折行之前的样子，补屏时按新的
+// 宽度重新折
+func (m *model) rememberPrinted(text string) {
+	if m.historyLog == nil {
+		return
+	}
+	for _, line := range strings.Split(text, "\n") {
+		*m.historyLog = append(*m.historyLog, strings.TrimRight(line, "\r"))
+	}
+	if n := len(*m.historyLog); n > printLogLines {
+		*m.historyLog = (*m.historyLog)[n-printLogLines:]
+	}
+}
+
+// printText 把内容打到历史区：折行、按屏幕上帧上方的剩余空间分块。
+// 不记历史账——补屏打出来的行本来就出自账本
+func (m *model) printText(text string) tea.Cmd {
 	lines := strings.Split(m.fitWidth(text), "\n")
 	rows := m.printRows()
 	if rows <= 0 || len(lines) <= rows {
@@ -3056,6 +3200,24 @@ func (m *model) print(text string) tea.Cmd {
 		lines = lines[n:]
 	}
 	return tea.Sequence(append(cmds, printed())...)
+}
+
+// historyTail 取最近 n 行历史（物理行，按当前宽度折行后），用来在改尺寸
+// 清屏之后把帧上方的历史补回屏幕
+func (m model) historyTail(n int) []string {
+	if n <= 0 || m.historyLog == nil {
+		return nil
+	}
+	log := *m.historyLog
+	var tail []string
+	for i := len(log) - 1; i >= 0 && len(tail) < n; i-- {
+		wrapped := strings.Split(m.fitWidth(strings.TrimRight(log[i], "\r")), "\n")
+		tail = append(append([]string{}, wrapped...), tail...)
+	}
+	if len(tail) > n {
+		tail = tail[len(tail)-n:]
+	}
+	return tail
 }
 
 // printChunk 把一块内容包成一次"打到历史区"。

@@ -83,6 +83,11 @@ func (s *vtScreen) control(b byte) {
 	case '\r':
 		s.curX = 0
 	case '\n':
+		// Bubble Tea 发现输入不是 TTY 时会假定终端把 NL 映射成 CR+NL（Linux 下
+		// mapNl，见 tea.go），只发 \n 不发 \r；假终端得跟着这样解释，否则每行都
+		// 从上一行的列位接着写，帧会一路右移、旧帧永远擦不掉。
+		// Windows 下渲染器显式发 \r\n，多回一次列首也无害。
+		s.curX = 0
 		s.lineFeed()
 	case '\b':
 		if s.curX > 0 {
@@ -188,43 +193,63 @@ func (s *vtScreen) csi(cmd ansi.Cmd, params ansi.Params) {
 // 而程序打印出去的行是按当时的宽度折好的。窗口一窄，这些行被终端拆开，
 // 光标被推下去，程序记的行数就和屏幕对不上了——而 inline 模式用的是相对光标，
 // 没有绝对定位可以退回。
+//
+// 对齐方式跟着真实终端走：放大时空行补在底部（内容留在原处），缩小时从顶部裁
+// （让光标留在屏幕里）。光标按内容位置映射过去，而不是随手摆到屏幕角落——
+// 渲染器算相对位移靠的就是这个位置。
 func (s *vtScreen) resize(nw, nh int) {
-	// 1. 把 scrollback 和当前屏幕拼成一串逻辑行（每行都是内容，不是折好的物理行）
+	// 1. 把 scrollback 和当前屏幕拼成一串逻辑行（每行都是内容，不是折好的物理行），
+	// 顺手记下光标落在哪条逻辑行、哪一列——终端改尺寸时光标是跟着内容走的，
+	// 不是被扔到屏幕角落。
 	var logical []string
 	logical = append(logical, s.back...)
+	backRows := len(s.back)
 	for _, row := range s.grid {
 		logical = append(logical, strings.TrimRight(s.plain(row), " "))
 	}
+	curLine := backRows + min(s.curY, len(logical)-1-backRows)
+	curCol := s.curX
 
-	// 2. 按新宽度重新折行，得到新的物理行
+	// 2. 按新宽度重新折行，得到新的物理行，并记下每条逻辑行的起点
+	starts := make([]int, len(logical))
 	var physical []string
-	for _, line := range logical {
+	for i, line := range logical {
+		starts[i] = len(physical)
 		physical = append(physical, wrapTo(line, nw)...)
 	}
+	curRow := starts[curLine] + curCol/max(nw, 1)
+	curCol %= max(nw, 1)
 
-	// 3. 从底部对齐：最后 nh 行留作屏幕，其余的进 scrollback
+	// 3. 对齐方式按真实终端的做法：缩小从顶部裁（让光标留在屏幕里），
+	//    放大把空行补在底部（内容留在原处，不会整体往下挪）。
+	var screen []string
 	if len(physical) >= nh {
-		s.back = physical[:len(physical)-nh]
-		physical = physical[len(physical)-nh:]
+		dropped := len(physical) - nh
+		s.back = physical[:dropped]
+		screen = physical[dropped:]
+		curRow -= dropped
+		if curRow < 0 {
+			curRow, curCol = 0, 0
+		}
 	} else {
-		pad := make([]string, nh-len(physical))
-		physical = append(pad, physical...)
-		s.back = nil
+		gridStart := starts[min(backRows, len(starts)-1)]
+		s.back = physical[:gridStart]
+		screen = physical[gridStart:]
+		curRow -= gridStart
+		if pad := nh - len(screen); pad > 0 {
+			screen = append(screen, make([]string, pad)...)
+		}
+	}
+	if curRow >= nh {
+		curRow, curCol = nh-1, 0
 	}
 
 	next := make([][]rune, nh)
-	for i, line := range physical {
+	for i, line := range screen {
 		next[i] = s.fitRow(line, nw)
 	}
 	s.grid, s.w, s.h = next, nw, nh
-
-	// 4. 程序打印完光标就停在内容的最后一行，reflow 之后它跟着内容走
-	s.curY = nh - 1
-	if last := strings.TrimRight(s.plain(next[nh-1]), " "); last != "" {
-		s.curX = min(ansi.StringWidth(last), nw-1)
-	} else {
-		s.curX = 0
-	}
+	s.curY, s.curX = curRow, min(curCol, nw-1)
 }
 
 // wrapTo 把一行按宽度折成多行，模拟终端的 reflow
@@ -296,6 +321,8 @@ type harness struct {
 	out *strings.Builder
 	scr *vtScreen
 	fed int
+	// pw 是程序的输入管道：假终端要像真终端一样回报光标位置查询（DSR）
+	pw *io.PipeWriter
 }
 
 func newHarness(t *testing.T, w, h int) *harness {
@@ -354,18 +381,33 @@ func newHarnessModel(t *testing.T, w, h int, m model) *harness {
 		}
 	})
 
-	hs := &harness{t: t, p: p, out: out, scr: newVTScreen(w, h)}
+	hs := &harness{t: t, p: p, out: out, scr: newVTScreen(w, h), pw: pw}
 	time.Sleep(250 * time.Millisecond) // 等开场白
 	return hs
 }
 
-// sync 只把新产生的输出喂给假终端，这样可以在中途改终端尺寸
+// sync 只把新产生的输出喂给假终端，这样可以在中途改终端尺寸。
+//
+// 输出里夹着光标位置查询（CSI 6 n）时，要像真终端一样回一条 CSI 行 ; 列 R，
+// 位置取查询到达那一刻屏幕上的光标。程序改完尺寸就靠这个回报来算帧上方
+// 有几行历史。
 func (hs *harness) sync() {
 	hs.t.Helper()
 	data := hs.out.String()
-	if len(data) > hs.fed {
-		hs.scr.feed([]byte(data[hs.fed:]))
-		hs.fed = len(data)
+	if len(data) <= hs.fed {
+		return
+	}
+	chunk := data[hs.fed:]
+	hs.fed = len(data)
+	for {
+		i := strings.Index(chunk, "\x1b[6n")
+		if i < 0 {
+			hs.scr.feed([]byte(chunk))
+			return
+		}
+		hs.scr.feed([]byte(chunk[:i]))
+		_, _ = fmt.Fprintf(hs.pw, "\x1b[%d;%dR", hs.scr.curY+1, hs.scr.curX+1)
+		chunk = chunk[i+len("\x1b[6n"):]
 	}
 }
 
@@ -482,6 +524,22 @@ func (hs *harness) send(msg tea.Msg) {
 	time.Sleep(80 * time.Millisecond)
 }
 
+// resize 改程序与假终端的尺寸，边喂输出边等程序把屏幕重新对齐。
+//
+// 程序改完尺寸会问光标位置（DSR），回晚了它会走超时兜底（只清屏、不补历史），
+// 所以这里不能只是一觉睡过去，要把新输出及时喂给假终端、把查询及时回了。
+func (hs *harness) resize(w, h int) {
+	hs.t.Helper()
+	hs.p.Send(tea.WindowSizeMsg{Width: w, Height: h})
+	hs.scr.resize(w, h) // 真实终端先重排，程序只能事后收到通知
+	deadline := time.Now().Add(400 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		hs.sync()
+		time.Sleep(5 * time.Millisecond)
+	}
+	hs.settle()
+}
+
 func probeUsage() domain.ContextUsage {
 	return domain.ContextUsage{
 		PromptTokens: 12000, ContextLimit: 1_000_000,
@@ -554,9 +612,7 @@ func TestReplayNoResidueAfterResize(t *testing.T) {
 			hs.send(eventMsg(domain.Event{Kind: domain.EventContent, Text: "回答"}))
 			hs.snapshot("改尺寸前")
 
-			hs.p.Send(tea.WindowSizeMsg{Width: c.nw, Height: c.nh})
-			hs.scr.resize(c.nw, c.nh) // 真实终端会先重排，程序只能事后收到通知
-			time.Sleep(250 * time.Millisecond)
+			hs.resize(c.nw, c.nh)
 			hs.snapshot("改尺寸后")
 
 			hs.send(eventMsg(domain.Event{Kind: domain.EventUsage, Usage: probeUsage()}))
